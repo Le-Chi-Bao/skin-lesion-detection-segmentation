@@ -49,7 +49,8 @@ def _response_markdown(response):
 
     cited = {item.get("chunk_id"): item for item in response.sources}
     sections.append("## Nguồn tham khảo")
-    for rank, hit in enumerate(response.hits, 1):
+    listed_hits = tuple(hit for hit in response.hits if hit.chunk.chunk_id in cited) if cited else response.hits
+    for rank, hit in enumerate(listed_hits, 1):
         citation = hit.chunk.citation
         document_id = citation.get("document_id")
         if document_id != hit.chunk.document_id or not hit.chunk.chunk_id:
@@ -100,11 +101,24 @@ def format_response(response) -> tuple[str, str]:
     if response.usage.get("requests", 0) and "cost" not in response.usage:
         status += " · API có thể tính phí; provider chưa báo chi phí."
     if response.status == "generation_disabled_by_operator":
-        status += " · Generation bị tắt theo cấu hình và quyền xử lý dữ liệu."
+        status += (" · Generation đang tắt. Ask with LLM cần generation.enabled=true và reviewer cấp "
+                   "external_processing cho từng tài liệu, đúng model/provider OpenRouter cùng thời hạn duyệt. "
+                   "Evidence Summary vẫn hoạt động local.")
     elif response.status == "outbound_processing_not_approved":
-        status += " · Provider chưa được cấp quyền xử lý outbound cho tài liệu này."
+        status += (" · Bị chặn bởi consent local_only. Cần external_processing được reviewer duyệt cho từng tài liệu, "
+                   "đích OpenRouter, model/provider/action khớp và xác nhận absent_reviewed cho định danh bệnh nhân. "
+                   "Evidence Summary vẫn hoạt động local.")
     elif response.status == "generator_unavailable":
         status += " · Không có model generation khả dụng."
+    elif response.status == "openrouter_timeout":
+        status += " · OpenRouter quá thời gian chờ; kết quả truy xuất local vẫn được giữ."
+    elif response.status == "openrouter_rate_limited":
+        status += " · OpenRouter giới hạn yêu cầu; kết quả truy xuất local vẫn được giữ."
+    elif response.status == "openrouter_unauthorized":
+        status += " · OpenRouter từ chối xác thực; kiểm tra OPENROUTER_API_KEY trong môi trường."
+    elif response.status in {"invalid_generation_response", "generation_incomplete",
+                             "generation_citations_rejected", "generation_model_mismatch"}:
+        status += " · Câu trả lời LLM không qua kiểm tra cấu trúc/citation; chỉ giữ nguồn truy xuất."
     elif response.status == "INSUFFICIENT_EVIDENCE":
         status += " · Corpus chưa có đủ bằng chứng cho câu hỏi."
     answer = f"<pre>{html.escape(response.answer)}</pre>" if response.answer else ""
@@ -118,9 +132,19 @@ def _render_status(response, interaction):
     label = " · SYNTHETIC DEMO" if response.synthetic else ""
     status = f"{response.mode}{label} · {response.elapsed_ms:.1f} ms · {response.status}"
     if interaction == MODE_LLM and response.status == "generation_disabled_by_operator":
-        status += " · Truy xuất thành công; LLM bị tắt theo cấu hình/quyền dữ liệu."
+        status += (" · Truy xuất local thành công; cần bật generation và reviewer cấp external_processing "
+                   "cho từng tài liệu với model/provider OpenRouter khớp. Evidence Summary vẫn hoạt động local.")
     elif interaction == MODE_LLM and response.status == "outbound_processing_not_approved":
-        status += " · Truy xuất thành công; provider chưa có quyền outbound."
+        status += (" · Bị chặn bởi consent local_only. Cần reviewer duyệt external_processing cho từng tài liệu, "
+                   "đích OpenRouter, model/provider/action khớp và absent_reviewed cho định danh bệnh nhân. "
+                   "Evidence Summary vẫn hoạt động local.")
+    elif interaction == MODE_LLM and response.status == "openrouter_timeout":
+        status += " · OpenRouter quá thời gian chờ; kết quả truy xuất local vẫn được giữ."
+    elif interaction == MODE_LLM and response.status.startswith("openrouter_"):
+        status += " · OpenRouter gặp lỗi; kết quả truy xuất local vẫn được giữ."
+    elif interaction == MODE_LLM and response.status in {"invalid_generation_response", "generation_incomplete",
+                                                          "generation_citations_rejected", "generation_model_mismatch"}:
+        status += " · Câu trả lời LLM không qua kiểm tra; kết quả truy xuất local vẫn được giữ."
     elif response.status == "INSUFFICIENT_EVIDENCE":
         status += " · Chưa đủ bằng chứng trong corpus."
     elif response.status == "NO_MATCH":
@@ -184,8 +208,12 @@ def render_rag_page(session_ttl: int = 3600):
         pass
     corpus_text = "Corpus local, embedding E5 và quyền index được cấu hình bởi operator." \
         if settings and settings.local_corpus else "Corpus và quyền xử lý được cấu hình bởi operator."
-    generation_text = "LLM khả dụng theo cấu hình." if settings and settings.generation.enabled \
-        else "LLM chưa khả dụng hoặc chưa được cấp quyền; Evidence Summary hoạt động cục bộ."
+    if settings and settings.local_corpus:
+        generation_text = ("Ask with LLM chỉ hoạt động khi có external_processing grant được reviewer duyệt "
+                           "cho từng tài liệu. Consent hiện tại local_only. Evidence Summary hoạt động local.")
+    else:
+        generation_text = "LLM khả dụng theo cấu hình." if settings and settings.generation.enabled \
+            else "LLM chưa bật; Evidence Summary hoạt động cục bộ."
     gr.Markdown(
         "## Medical RAG\n" + corpus_text + " " + generation_text +
         "\n\nKhông nhập tên, mã định danh hoặc thông tin cá nhân bệnh nhân. "

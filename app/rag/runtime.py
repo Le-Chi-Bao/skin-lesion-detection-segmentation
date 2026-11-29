@@ -35,7 +35,7 @@ def create_service(*, demo: bool = False, config_path: Path | None = None,
     if settings.local_corpus is not None and (demo or config_path is None):
         raise RAGError("local_corpus_requires_operator_config")
     if settings.local_corpus is not None and (settings.embedding.backend != "local"
-            or settings.reranking.enabled or settings.generation.enabled):
+            or settings.reranking.enabled):
         raise RAGError("local_consent_does_not_allow_cloud_processing")
     if config_path and settings.embedding.backend == "local":
         model = Path(settings.embedding.model)

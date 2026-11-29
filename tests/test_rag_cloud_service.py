@@ -42,8 +42,10 @@ class MockRouter:
                 {"index": i, "relevance_score": 1 - i * 0.1} for i in range(payload["top_n"])], "usage": usage})
         context = json.loads(payload["messages"][1]["content"])
         item = context["evidence"][0]
+        evidence_id = item["evidence_id"]
         return httpx.Response(200, json={"model": payload["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
-            "insufficient_evidence": False, "claims": [{"evidence_id": item["evidence_id"], "quote": item["text"]}]})}}], "usage": usage})
+            "insufficient_evidence": False, "answer": f"Bằng chứng trích nguyên văn {evidence_id}. [{evidence_id}]",
+            "claims": [{"evidence_id": evidence_id, "quote": item["text"]}]})}}], "usage": usage})
 
 
 @pytest.fixture(autouse=True)

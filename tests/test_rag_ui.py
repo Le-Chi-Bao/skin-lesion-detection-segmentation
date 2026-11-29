@@ -7,7 +7,7 @@ from app.config import AppConfig
 from app.core.temporary_files import TemporaryFiles
 from app.rag.models import SearchHit
 from app.rag.runtime import create_service
-from app.ui.rag_page import format_response, search_documents
+from app.ui.rag_page import MODE_LLM, _render_status, format_response, search_documents
 from app.ui.shell import build_shell
 
 
@@ -62,3 +62,15 @@ def test_ui_never_echoes_rejected_document_metadata(monkeypatch):
     state, results, status = search_documents("skin", "BM25", 5, None)
     assert state is None and not results
     assert "DENIED PRIVATE" not in status
+
+
+def test_ask_with_llm_keeps_local_retrieval_and_reports_required_approval():
+    service = create_service(demo=True)
+    try:
+        response = service.search("skin lesion", "BM25", top_k=5, ask=True)
+        status = _render_status(response, MODE_LLM)
+        assert response.status == "generation_disabled_by_operator"
+        assert response.hits and not response.answer and response.usage["requests"] == 0
+        assert "external_processing" in status and "Evidence Summary vẫn hoạt động local" in status
+    finally:
+        service.close()

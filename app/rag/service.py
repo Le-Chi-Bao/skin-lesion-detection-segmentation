@@ -250,10 +250,13 @@ class RAGService:
                 except Exception:
                     status = "retrieval_failed"
                 if status not in {"OK", "NO_MATCH", "INSUFFICIENT_EVIDENCE", "DEGRADED_HYBRID_WITHOUT_RERANK"}:
-                    can_preserve_retrieval = (ask and generation_attempted and status in {
+                    can_preserve_retrieval = (ask and generation_attempted and (status.startswith("openrouter_")
+                        or status in {
                         "generation_disabled_by_operator", "generator_unavailable",
-                        "outbound_processing_not_approved",
-                    })
+                        "outbound_processing_not_approved", "invalid_generation_response",
+                        "generation_incomplete", "generation_citations_rejected",
+                        "generation_model_mismatch", "cloud_request_budget_exceeded",
+                    }))
                     if can_preserve_retrieval:
                         try:
                             current, _ = self._refresh()

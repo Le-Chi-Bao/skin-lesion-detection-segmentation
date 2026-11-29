@@ -7,6 +7,7 @@ This adapter only accepts a hash-bound operator consent for eight local PDFs/MDs
 import hashlib
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -113,6 +114,32 @@ class LocalKitRights:
 
     def allows(self, document):
         return not document.synthetic and self.evidence(document.record["local_binding"]) is not None
+
+    def external_evidence(self, document, action, model, provider):
+        """Require a separate, hash-bound outbound grant for every local-kit document."""
+        try:
+            binding = document.record["local_binding"]
+            if not provider or not self.allows(document):
+                return None
+            approval = json.loads(self.approval.read_bytes())
+            matches = [item for item in approval.get("external_processing", [])
+                       if item.get("document_id") == document.document_id
+                       and item.get("binding") == binding]
+            if len(matches) != 1:
+                return None
+            grant = matches[0]
+            now = datetime.now(UTC)
+            if (grant["status"] != "allowed" or grant["patient_identifiers"] != "absent_reviewed"
+                    or grant["destination"] != "https://openrouter.ai/api/v1"
+                    or not isinstance(grant["reviewer_id"], str) or not grant["reviewer_id"].strip()
+                    or not isinstance(grant["evidence"], str) or not grant["evidence"].strip()
+                    or not datetime.fromisoformat(grant["reviewed_at"]) <= now
+                    < datetime.fromisoformat(grant["review_again_at"])):
+                return None
+            route = {"action": action, "model": model, "provider": provider}
+            return grant if grant["routes"].count(route) == 1 else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
 
 
 class LocalKitImporter:
