@@ -1,5 +1,9 @@
 # Hệ thống hỗ trợ phân tích tổn thương da
 
+## Hướng dẫn làm việc với repo
+
+Các quy tắc chung và bảng chỉ dẫn theo công việc nằm trong [AGENTS.md](AGENTS.md). Hướng dẫn chi tiết cho CV, huấn luyện detection, RAG và nghiệm thu nằm trong [docs/agents/](docs/agents/).
+
 WP-CV4 (26/11/2026): đã xác minh các inference export E1/E2/E3 bằng checksum, metadata,
 strict state_dict và inference CPU thật. Registry chọn E2
 `E2-a2301ed5919a4b9089dc3cc73af65e70`; E1 mới giữ inactive để rollback, E3 inactive.
