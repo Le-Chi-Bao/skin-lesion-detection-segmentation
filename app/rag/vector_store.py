@@ -47,8 +47,11 @@ class ChromaDenseRetriever(DenseRetriever):
                 if hashlib.sha256(text.encode("utf-8")).hexdigest() != meta["content_sha256"]:
                     raise RAGError("persistent_vector_content_mismatch")
                 normalized = self._normalized([vector])
-                if normalized.shape[1] != self.embedder.config.dimensions:
+                configured = self.embedder.config.dimensions
+                if configured is not None and normalized.shape[1] != configured:
                     raise RAGError("embedding_dimension_mismatch")
+                if getattr(self.embedder, "dimension", None) is None:
+                    self.embedder.dimension = normalized.shape[1]
                 cache[meta["content_sha256"]] = normalized[0]
         missing = {}
         for chunk in ordered:
@@ -60,7 +63,10 @@ class ChromaDenseRetriever(DenseRetriever):
         for start in range(0, len(keys), batch_size):
             batch = keys[start:start + batch_size]
             vectors = self._normalized(self.embedder.embed_documents([missing[k] for k in batch]))
-            if vectors.shape != (len(batch), self.embedder.config.dimensions):
+            if vectors.shape[0] != len(batch) or vectors.shape[1] < 1:
+                raise RAGError("embedding_dimension_mismatch")
+            configured = self.embedder.config.dimensions
+            if configured is not None and vectors.shape[1] != configured:
                 raise RAGError("embedding_dimension_mismatch")
             cache.update(zip(batch, vectors))
             self.embedded_count += len(batch)

@@ -158,6 +158,36 @@ class GenerationConfig:
 
 
 @dataclass(frozen=True)
+class JudgeConfig:
+    """OpenRouter settings for the WP6E LLM labeler."""
+
+    enabled: bool = False
+    model: str = "openai/gpt-4o-mini"
+    provider: str | None = None
+    temperature: float = 0
+    max_tokens: int = 800
+    request_timeout: float = 30
+    max_input_chars: int = 30000
+
+    def __post_init__(self):
+        _route("openrouter", self.provider, self.request_timeout)
+        if (type(self.enabled) is not bool or not _text(self.model)
+                or not _number(self.temperature) or not 0 <= self.temperature <= 2
+                or not _integer(self.max_tokens, 1) or not _integer(self.max_input_chars, 1)):
+            raise RAGError("invalid_judge_config")
+
+
+@dataclass(frozen=True)
+class EvaluationConfig:
+    judge: JudgeConfig = field(default_factory=JudgeConfig)
+    max_requests: int = 250
+
+    def __post_init__(self):
+        if not isinstance(self.judge, JudgeConfig) or not _integer(self.max_requests, 1, 1000):
+            raise RAGError("invalid_evaluation_config")
+
+
+@dataclass(frozen=True)
 class RetrievalConfig:
     # Runtime/CLI/UI default; direct RAGService.search() retains Hybrid/5.
     mode: str = "BM25"
@@ -226,6 +256,7 @@ class RAGConfig:
     cloud: CloudConfig = field(default_factory=CloudConfig)
     reranking: RerankingConfig = field(default_factory=RerankingConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     local_corpus: LocalCorpusConfig | None = None
     vector_store: VectorStoreConfig | None = None
 
@@ -236,12 +267,10 @@ class RAGConfig:
                 or self.vector_store is not None and not isinstance(self.vector_store, VectorStoreConfig)
                 or self.local_corpus is not None and self.paths is not None):
             raise RAGError("invalid_local_corpus_config")
-        if self.vector_store is not None and self.embedding.backend != "local":
-            raise RAGError("persistent_store_requires_local_embedding")
         for name, cls in (("chunking", ChunkConfig), ("bm25", BM25Config),
                           ("embedding", EmbeddingConfig), ("retrieval", RetrievalConfig),
                           ("cloud", CloudConfig), ("reranking", RerankingConfig),
-                          ("generation", GenerationConfig)):
+                          ("generation", GenerationConfig), ("evaluation", EvaluationConfig)):
             if not isinstance(getattr(self, name), cls):
                 raise RAGError("invalid_rag_config_fields")
         if not _number(self.rrf_k) or self.rrf_k <= 0:
@@ -253,7 +282,7 @@ class RAGConfig:
     def from_dict(cls, value):
         path_keys = {f.name for f in fields(PathConfig)}
         keys = path_keys | {"chunking", "bm25", "embedding", "retrieval", "rrf_k", "candidates",
-                           "cloud", "reranking", "generation", "local_corpus", "vector_store"}
+                           "cloud", "reranking", "generation", "evaluation", "local_corpus", "vector_store"}
         if not isinstance(value, dict) or set(value) - keys:
             raise RAGError("invalid_rag_config_fields")
         present = path_keys & value.keys()
@@ -264,6 +293,11 @@ class RAGConfig:
             raise RAGError("invalid_cloud_config")
         cloud = dict(cloud)
         cloud["retry_policy"] = _section(RetryPolicy, cloud.get("retry_policy", {}))
+        evaluation = value.get("evaluation", {})
+        if not isinstance(evaluation, dict):
+            raise RAGError("invalid_evaluation_config")
+        evaluation = dict(evaluation)
+        evaluation["judge"] = _section(JudgeConfig, evaluation.get("judge", {}))
         embedding = value.get("embedding", {})
         if isinstance(embedding, dict) and embedding.get("backend") == "openrouter":
             embedding = {"model": "baai/bge-m3", "query_prefix": "", "passage_prefix": "", **embedding}
@@ -276,6 +310,7 @@ class RAGConfig:
                    cloud=_section(CloudConfig, cloud),
                    reranking=_section(RerankingConfig, value.get("reranking", {})),
                    generation=_section(GenerationConfig, value.get("generation", {})),
+                   evaluation=_section(EvaluationConfig, evaluation),
                    local_corpus=_section(LocalCorpusConfig, value["local_corpus"]) if "local_corpus" in value else None,
                    vector_store=_section(VectorStoreConfig, value["vector_store"]) if "vector_store" in value else None)
 

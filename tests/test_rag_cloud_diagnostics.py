@@ -23,6 +23,9 @@ class Router:
         self.listed = True
         self.vector = [1.0, 2.0, 3.0]
         self.provider = None
+        self.response_model = None
+        self.response_rows = None
+        self.catalog_ids = ["baai/bge-m3"]
 
     def __call__(self, request):
         self.calls.append(request)
@@ -32,13 +35,18 @@ class Router:
             return httpx.Response(self.auth_status, json={"data": {
                 "label": "PRIVATE_ACCOUNT_LABEL", "limit": 900, "secret": TEST_SECRET}})
         if request.url.path == "/api/v1/embeddings/models":
-            return httpx.Response(200, json={"data": [{"id": "baai/bge-m3"}] if self.listed else []})
+            return httpx.Response(200, json={"data": [{"id": model} for model in self.catalog_ids]
+                                              if self.listed else []})
         assert request.method == "POST" and request.url.path == "/api/v1/embeddings"
         payload = json.loads(request.content)
         production = isinstance(payload["input"], list)
         status = self.production_status if production else self.minimal_status
-        data = {"model": payload["model"], "data": [{"index": 0, "embedding": self.vector}],
+        data = {"model": self.response_model or payload["model"],
+                "data": self.response_rows if self.response_rows is not None else
+                [{"index": 0, "embedding": self.vector}],
                 "usage": {"total_tokens": 4, "cost": 0.00001, "PRIVATE": TEST_SECRET}}
+        if self.response_rows == "missing":
+            data.pop("data")
         if self.provider is not None:
             data["provider"] = self.provider
         # Even adversarial errors must not escape through diagnostic output.
@@ -155,8 +163,51 @@ def test_bad_minimal_vector_does_not_trigger_second_paid_probe(vector):
     router.vector = vector
     report = run(router, live=True, include_production=True)
     assert report["minimal_embedding"]["http_status"] == 200
-    assert report["minimal_embedding"]["code"] == "diagnostic_invalid_embedding_response"
+    assert report["minimal_embedding"]["code"] == "diagnostic_invalid_embeddings"
     assert report["paid_requests"] == 1
+    assert TEST_SECRET not in json.dumps(report)
+    assert "response_shape" in report["minimal_embedding"]
+
+
+def test_mismatched_response_model_is_explained_without_body_values():
+    router = Router()
+    router.response_model = "qwen/alternate-model"
+    report = run(router, live=True, include_production=True)
+    result = report["minimal_embedding"]
+    assert result["code"] == "diagnostic_embedding_model_mismatch"
+    assert result["response_shape"]["model_returned"] == "qwen/alternate-model"
+    assert not result["response_shape"]["model_matches_requested"]
+    assert report["production_embedding"]["code"] == "NOT_RUN"
+
+
+def test_canonical_model_casing_is_accepted_by_diagnostic():
+    router = Router()
+    router.response_model = "Qwen/Qwen3-Embedding-8B"
+    router.catalog_ids = ["qwen/qwen3-embedding-8b"]
+    config = RAGConfig.from_dict({"embedding": {"backend": "openrouter", "model": "qwen/qwen3-embedding-8b"}})
+    report = run(router, settings=config, live=True)
+    assert report["minimal_embedding"]["code"] == "OK"
+    assert report["minimal_embedding"]["response_shape"]["model_matches_requested"]
+
+
+@pytest.mark.parametrize(("rows", "expected"), [
+    ("missing", "diagnostic_invalid_embeddings_count"),
+    ([{"index": "0", "embedding": [1, 2, 3]}], "diagnostic_invalid_embeddings"),
+    ([{"index": 0, "embedding": []}], "diagnostic_invalid_embeddings"),
+    ([{"index": 0, "embedding": [4, 5, 6]}, {"index": 1, "embedding": [7]}],
+     "diagnostic_invalid_embeddings_count"),
+])
+def test_invalid_response_shape_reports_safe_fields_and_stops(rows, expected):
+    router = Router()
+    router.response_rows = rows
+    report = run(router, live=True, include_production=True)
+    result = report["minimal_embedding"]
+    assert result["code"] == expected
+    assert result["response_shape"]["data_count"] == (len(rows) if isinstance(rows, list) else None)
+    assert report["production_embedding"]["code"] == "NOT_RUN"
+    serialized = json.dumps(report)
+    assert TEST_SECRET not in serialized and "PRIVATE_ERROR" not in serialized
+    assert '"embedding": [' not in serialized and '"embedding": {' not in serialized
 
 
 def test_unknown_model_no_substitution_no_post():

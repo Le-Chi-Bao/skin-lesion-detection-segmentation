@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 
 from app.rag.cloud.client import BASE_URL, OpenRouterClient
-from app.rag.cloud.embeddings import OpenRouterEmbedder
+from app.rag.cloud.embeddings import OpenRouterEmbedder, validate_embedding_response
 from app.rag.config import RAGConfig
 from app.rag.models import RAGError
 from app.rag.runtime import load_environment
@@ -91,24 +91,56 @@ def _capture_production(settings):
         client.close()
 
 
-def _embedding_summary(data, model):
-    """Independent validation for minimal float-vector responses; never returns a vector."""
-    summary = {"model_requested": model, "vector_dimension": None, "usage": _numeric_usage(data)}
-    rows = data.get("data")
-    if (data.get("model") != model or not isinstance(rows, list) or len(rows) != 1
-            or not isinstance(rows[0], dict) or type(rows[0].get("index")) is not int
-            or rows[0]["index"] != 0):
-        return {**summary, "code": "diagnostic_invalid_embedding_response"}
-    vector = rows[0].get("embedding")
+def _response_shape(data, requested_model):
+    """Return allowlisted response metadata only; never retain body values or vectors."""
+    model = data.get("model") if isinstance(data, dict) else None
+    rows = data.get("data") if isinstance(data, dict) else None
+    row = rows[0] if isinstance(rows, list) and rows else None
+    vector = row.get("embedding") if isinstance(row, dict) else None
+    finite = None
+    nonzero = None
+    if isinstance(vector, list):
+        try:
+            finite = all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+            nonzero = finite and any(value != 0 for value in vector)
+        except OverflowError:
+            finite, nonzero = False, False
+    safe_model = model[:200] if isinstance(model, str) else None
+    return {
+        "top_level_keys": sorted(key for key in ("model", "data", "object", "usage", "provider", "id")
+                                  if isinstance(data, dict) and key in data),
+        "model_returned": safe_model,
+        "model_matches_requested": (isinstance(model, str) and isinstance(requested_model, str)
+                                    and model.casefold() == requested_model.casefold()),
+        "data_type": type(rows).__name__ if rows is not None else "missing",
+        "data_count": len(rows) if isinstance(rows, list) else None,
+        "first_item_type": type(row).__name__ if row is not None else "missing",
+        "first_item_has_index": isinstance(row, dict) and "index" in row,
+        "first_item_index_type": type(row.get("index")).__name__ if isinstance(row, dict) else None,
+        "first_item_index_is_zero": type(row.get("index")) is int and row["index"] == 0
+        if isinstance(row, dict) else False,
+        "first_item_has_embedding": isinstance(row, dict) and "embedding" in row,
+        "embedding_type": type(vector).__name__ if vector is not None else "missing",
+        "vector_dimension": len(vector) if isinstance(vector, list) else None,
+        "vector_values_finite": finite,
+        "vector_nonzero": nonzero,
+    }
+
+
+def _embedding_summary(data, model, *, expected_dimension=None):
+    """Validate with the production adapter contract and return filtered diagnostics."""
+    summary = {"model_requested": model, "usage": _numeric_usage(data),
+               "response_shape": _response_shape(data, model)}
     try:
-        valid = (isinstance(vector, list) and bool(vector)
-                 and all(type(v) in (int, float) and math.isfinite(v) for v in vector)
-                 and any(v != 0 for v in vector))
-    except OverflowError:
-        valid = False
-    if not valid:
-        return {**summary, "code": "diagnostic_invalid_embedding_response"}
-    return {**summary, "code": "OK", "vector_dimension": len(vector)}
+        vectors, dimension, _ = validate_embedding_response(
+            data, model, 1, dimension=expected_dimension)
+    except RAGError as exc:
+        summary["code"] = "diagnostic_" + str(exc)
+        summary["vector_dimension"] = summary["response_shape"]["vector_dimension"]
+        return summary
+    summary.update(code="OK", vector_dimension=dimension,
+                   adapter_vector_count=int(vectors.shape[0]))
+    return summary
 
 
 def run_diagnostics(*, settings=None, live=False, include_production=False, transport=None):
@@ -222,7 +254,8 @@ def run_diagnostics(*, settings=None, live=False, include_production=False, tran
         # A deliberately omits optional routing fields, exactly as the minimal contract.
         result, data = send("POST", "/embeddings", {"model": settings.embedding.model, "input": SYNTHETIC_INPUT})
         if result["code"] == "OK":
-            result.update(_embedding_summary(data, settings.embedding.model))
+            result.update(_embedding_summary(data, settings.embedding.model,
+                                             expected_dimension=settings.embedding.dimensions))
         report["minimal_embedding"] = result
         if result["code"] != "OK":
             report["production_embedding"]["reason"] = "minimal_embedding_failed_stop"
@@ -233,7 +266,8 @@ def run_diagnostics(*, settings=None, live=False, include_production=False, tran
             return _redact(report, key)
         result, data = send("POST", "/embeddings", production)
         if result["code"] == "OK":
-            result.update(_embedding_summary(data, settings.embedding.model))
+            result.update(_embedding_summary(data, settings.embedding.model,
+                                             expected_dimension=settings.embedding.dimensions))
             # Preserve the adapter's configured dimension/provider expectations.
             if (result["code"] == "OK" and settings.embedding.dimensions is not None
                     and result["vector_dimension"] != settings.embedding.dimensions):

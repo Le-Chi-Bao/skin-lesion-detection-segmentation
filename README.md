@@ -17,7 +17,7 @@ Demo acceptance 25/11/2026: **hai mô hình thật và Chromium đã đạt trê
 | --- | --- |
 | Tổng quan | Thông tin ứng dụng và trạng thái mô-đun |
 | Computer Vision | Tải JPEG/PNG; phân đoạn và detection độc lập; bốn thẻ xem ảnh, opacity, xuất Overlay và Localization PNG ở kích thước gốc. |
-| Medical RAG | BM25 / Dense E5 Small / Hybrid RRF, citation document ID và trang PDF, retrieval-only local |
+| Medical RAG | BM25 / Dense OpenRouter / Hybrid RRF, citation document ID và trang PDF; OpenRouter rerank/generation theo cấu hình |
 | Report | Báo cáo tổng hợp MVP và trạng thái kiểm thử |
 
 Nút **Phân tích** khả dụng khi ít nhất một mô hình đã nạp thành công và phiên có ảnh hợp lệ. **Localization** phân biệt box từ mask SegFormer (vàng) và detection Faster R-CNN (đỏ, có điểm). Một mô hình lỗi vẫn giữ kết quả thành công của mô hình kia. Điểm detection không phải xác suất ung thư. [Kiến trúc, artifact, kiểm chứng và giới hạn cuối sprint](docs/FINAL_CV_MVP.md).
@@ -101,7 +101,7 @@ Gradio quản lý riêng tệp tải lên trong `runtime/gradio-cache/` theo tu�
 
 ## Medical RAG
 
-Tám tài liệu được nạp từ corpus local đã đồng ý indexing, dùng multilingual E5 Small 384 chiều trên CPU và ChromaDB hiện có. Cấu hình local không bật reranking hay generation outbound. Không gửi corpus lên cloud chỉ vì đã có quyền indexing local.
+Tám tài liệu được nạp từ corpus local đã đồng ý indexing và xử lý OpenRouter. Cấu hình dùng model riêng theo stage: embedding `qwen/qwen3-embedding-8b`, reranker `cohere/rerank-4-fast`, generation `anthropic/claude-sonnet-4.6`, judge `openai/gpt-5.5`; ChromaDB được tách theo fingerprint embedding trong `config/rag.local.json`. API key lấy từ `.env`; consent vẫn hash-bind từng tài liệu và kiểm tra lại trước request.
 
 ```powershell
 $env:RAG_CONFIG = (Resolve-Path 'config/rag.local.json').Path
@@ -112,22 +112,46 @@ Trong tab **Medical RAG**, chọn BM25, Dense hoặc Hybrid, đặt số nguồn
 
 - **Retrieve Only** hiển thị đoạn truy xuất, score, tiêu đề, trang PDF, chunk ID và URL nguồn.
 - **Evidence Summary** chọn các câu nguyên văn dựa trên trùng lặp từ khóa. Đây là trích đoạn có dẫn chứng, không phải câu trả lời do LLM tạo. Nếu không chọn được câu phù hợp, chế độ này abstain.
-- **Ask with LLM** chạy retrieval trước. Với cấu hình corpus hiện tại, generation bị tắt bởi quyền xử lý dữ liệu. Không dùng Ollama cho hệ thống này.
+- **Ask with LLM** chạy retrieval trước rồi gửi câu hỏi và evidence đến OpenRouter theo model/provider trong `config/rag.local.json`. Quyền xử lý outbound được ghi rõ trong consent đã gắn hash của corpus; `.env` chỉ chứa API key và bị gitignore. Không nhập thông tin định danh bệnh nhân.
 
 Markdown được render bằng component Gradio có sanitize HTML. Mỗi nguồn đánh dấu riêng trạng thái `needs_human_review`; kiểm tra metadata không đồng nghĩa với xác minh nội dung. Mở accordion văn bản gốc để đọc chunk nguyên trạng. Không nhập thông tin nhận dạng bệnh nhân.
 
-WP6E giữ 40 câu hỏi. Khi chưa có chunk liên quan được con người duyệt, Precision@5, Recall@5, MRR@10 và nDCG@5 được báo `N/A`. Cài dependency đánh giá đã pin và chạy:
+WP6E giữ nguyên 40 câu hỏi nguồn. LLM judge qua OpenRouter chấm relevance trên pool hợp nhất Top-30 của BM25, Dense và Hybrid; metric được ghi là LLM-judged và Recall là pool-relative. Nhãn judge lưu riêng, không thay đổi human-review. Mỗi lần chạy bị giới hạn 500 request trong cấu hình:
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -r requirements-rag-evaluation.txt
-.venv\Scripts\python.exe scripts\rag_evaluate.py --repeats 3
+.venv\Scripts\python.exe scripts\rag_evaluate.py --repeats 3 --judge-labels
 ```
 
 Kết quả nằm trong `runtime/rag/ragas_evaluation/`; [báo cáo và giới hạn](docs/RAGAS_EVALUATION_REPORT.md), [mẫu 15 câu review](data/rag/evaluation_review_template.csv) và [hướng dẫn review](docs/WP6E_HUMAN_REVIEW_GUIDE.md). Kết quả Main System v1.1 trước đánh giá vẫn được lưu trong [acceptance](docs/MAIN_SYSTEM_V1_1_FINAL_ACCEPTANCE.md). Demo CV vẫn theo [demo runbook](docs/DEMO_RUNBOOK.md).
 
 ## Kiểm thử
 
-Medical RAG local hiện dùng multilingual E5 Small, ChromaDB, BM25 / Dense / Hybrid và ba chế độ hiển thị. Generation không được bật với corpus chỉ có quyền local indexing. Nội dung citation vẫn cần human review theo trạng thái nguồn.
+### Nghiệm thu end-to-end
+
+Runner tạo báo cáo JSON, Markdown, JUnit và log trong thư mục Git-ignored `runtime/system_evaluation/<timestamp>/`. Mặc định chạy regression suite offline cùng kiểm kê Python, dependency, Git, registry và checksum artifact. Ca bị skip được ghi là `PARTIAL`; runner không cài dependency, tải model, sửa cấu hình hay tự gửi dữ liệu lên OpenRouter.
+
+```powershell
+.venv\Scripts\python.exe scripts\system_evaluate.py
+```
+
+Các bước bổ sung cần opt-in riêng:
+
+```powershell
+# Nạp checkpoint cục bộ và chạy inference CV thật; có thể tốn CPU/RAM và thời gian.
+.venv\Scripts\python.exe scripts\system_evaluate.py --real-cv
+
+# Gửi một embedding synthetic tối thiểu để chẩn đoán OpenRouter.
+.venv\Scripts\python.exe scripts\system_evaluate.py --openrouter-diagnostic
+
+# Gửi corpus đã được consent cùng 40 câu hỏi tới embedding/judge; có thể phát sinh phí.
+# Chạy riêng khi chẩn đoán dịch vụ đã đạt và chủ động chấp nhận lượt gọi API.
+.venv\Scripts\python.exe scripts\system_evaluate.py --openrouter-corpus --repeats 1
+```
+
+`--openrouter-diagnostic` và `--openrouter-corpus` độc lập. Mỗi lần chạy ghi trạng thái `PASS`, `PARTIAL`, `BLOCKED` hoặc `NOT_RUN`; stage chưa chạy không được tính là đạt. Sau đó hoàn tất checklist người duyệt trong `report.md`. Đây là nghiệm thu phần mềm/nghiệp vụ vận hành, không phải xác nhận độ chính xác lâm sàng. Corpus RAGAS gần nhất bị rate limit HTTP 429; checkpoint truy xuất có thể được resume bởi evaluator hiện tại, nhưng stage live chỉ nên chạy lại sau khi quota OpenRouter sẵn sàng. Xem [hướng dẫn nghiệm thu demo](docs/DEMO_RUNBOOK.md) và [WP6E](docs/WP6E_RAG_EVALUATION.md).
+
+Medical RAG dùng ChromaDB, BM25 / Dense / Hybrid và ba chế độ hiển thị. Embedding, reranking, generation và RAGAS judge gọi OpenRouter theo cấu hình; nội dung citation vẫn giữ trạng thái review nguồn và các nhãn LLM không được coi là human review.
 Thiết kế adapter OpenRouter, quyền outbound, cache, cấu hình key và acceptance WP6B lịch sử:
 [WP6B Cloud OpenRouter](docs/WP6B_CLOUD_OPENROUTER.md).
 Hướng dẫn dữ liệu, quyền AI, demo tổng hợp và kết quả kiểm thử: [WP6A RAG Foundation](docs/WP6A_RAG_FOUNDATION.md).
@@ -140,7 +164,7 @@ $env:RAG_SYNTHETIC_DEMO = '1'
 ```
 
 Chọn **Medical RAG** rồi Search. Corpus demo luôn có nhãn **SYNTHETIC DEMO** và tách biệt với corpus tám tài liệu.
-BM25 dùng được ngay. Cấu hình synthetic có thể dùng OpenRouter cho Dense/Hybrid; cần API key và quyền outbound riêng. Không dùng synthetic demo để suy ra quyền xử lý corpus thật. JSON WP6A cũ vẫn dùng backend local đã cấu hình.
+BM25 dùng được ngay. Cấu hình synthetic có thể dùng OpenRouter cho Dense/Hybrid; quyền live synthetic vẫn cần opt-in riêng. Cấu hình `rag.local.json` cho phép OpenRouter trên corpus tám tài liệu đã hash-bind. JSON WP6A cũ vẫn dùng backend local đã cấu hình.
 Tắt demo bằng `Remove-Item Env:RAG_SYNTHETIC_DEMO`.
 
 ```powershell

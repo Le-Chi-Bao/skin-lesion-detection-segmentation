@@ -1,5 +1,6 @@
-"""Browser integration with fixed SYNTHETIC DEMO data and independent browser sessions."""
+"""Browser integration with synthetic demo data and explicit live-test opt-in."""
 
+import json
 import os
 import re
 import socket
@@ -78,6 +79,10 @@ def test_browser_local_rag_summary_sources_and_abstention(tmp_path):
     config_path = PROJECT_ROOT / "config/rag.local.json"
     if not config_path.is_file() or not (PROJECT_ROOT / "data/rag/markdown").is_dir():
         pytest.skip("local consent-bound RAG corpus is unavailable")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if (config.get("embedding", {}).get("backend") == "openrouter"
+            and os.environ.get("RAG_LIVE_TESTS") != "1"):
+        pytest.skip("live OpenRouter corpus test requires RAG_LIVE_TESTS=1 and a passing model diagnostic")
     with api.sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
             pytest.skip("Chromium is not installed")

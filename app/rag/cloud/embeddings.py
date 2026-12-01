@@ -16,6 +16,45 @@ def digest(value):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def validate_embedding_response(data, model, count, *, dimension=None, observed_provider=None):
+    """Apply the production response contract and return ordered vectors and metadata."""
+    returned_model = data.get("model") if isinstance(data, dict) else None
+    if (not isinstance(returned_model, str) or not isinstance(model, str)
+            or returned_model.casefold() != model.casefold()):
+        raise RAGError("embedding_model_mismatch")
+    actual_provider = data.get("provider")
+    if actual_provider is not None:
+        if not isinstance(actual_provider, str) or not actual_provider.strip():
+            raise RAGError("embedding_provider_mismatch")
+        if (observed_provider is not None
+                and actual_provider.casefold() != observed_provider.casefold()):
+            raise RAGError("embedding_provider_mismatch")
+    rows = data.get("data")
+    if not isinstance(rows, list) or len(rows) != count:
+        raise RAGError("invalid_embeddings_count")
+    ordered = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RAGError("invalid_embeddings")
+        index, vector = row.get("index"), row.get("embedding")
+        if (type(index) is not int or not 0 <= index < count or index in ordered
+                or not isinstance(vector, list) or not vector
+                or any(type(value) not in (int, float) for value in vector)):
+            raise RAGError("invalid_embeddings")
+        try:
+            array = np.asarray(vector, dtype=np.float64)
+            norm = np.linalg.norm(array)
+        except (ValueError, TypeError, OverflowError):
+            raise RAGError("invalid_embeddings") from None
+        if not np.isfinite(array).all() or not np.isfinite(norm) or norm <= 0:
+            raise RAGError("invalid_embeddings")
+        if dimension is not None and len(vector) != dimension:
+            raise RAGError("embedding_dimension_mismatch")
+        dimension = len(vector)
+        ordered[index] = array / norm
+    return np.asarray([ordered[index] for index in range(count)]), dimension, actual_provider
+
+
 class OpenRouterEmbedder:
     def __init__(self, config, client):
         self.config, self.client = config, client
@@ -23,7 +62,7 @@ class OpenRouterEmbedder:
         self.namespace = uuid4().hex
         self.dimension = config.dimensions
         self._observed_provider = None
-        self._cache, self._prepared = {}, {}
+        self._cache, self._prepared, self._query_cache = {}, {}, {}
         self._fingerprint = self.fingerprint
 
     @staticmethod
@@ -36,6 +75,15 @@ class OpenRouterEmbedder:
                        "routing": routing(self.config.provider), "normalization": "l2-v1"})
 
     @property
+    def persistent_fingerprint(self):
+        return digest({"model": self.config.model, "provider": self.config.provider,
+                       "dimensions": self.config.dimensions, "query_prefix": self.config.query_prefix,
+                       "passage_prefix": self.config.passage_prefix,
+                       "document_input_type": self.config.document_input_type,
+                       "query_input_type": self.config.query_input_type,
+                       "endpoint": "/embeddings", "normalization": "l2-v1"})
+
+    @property
     def metadata(self):
         return {"model": self.config.model, "provider": self.config.provider,
                 "reported_provider": self._observed_provider,
@@ -45,6 +93,7 @@ class OpenRouterEmbedder:
     def clear_cache(self):
         self._cache.clear()
         self._prepared.clear()
+        self._query_cache.clear()
 
     def prepare_index(self, chunks, corpus):
         if self.fingerprint != self._fingerprint or self.namespace != corpus:
@@ -82,41 +131,10 @@ class OpenRouterEmbedder:
                 payload["input_type"] = input_type
             data = self.client.post("/embeddings", payload, timeout=self.config.request_timeout,
                                     authorize=self.authorize)
-            if data.get("model") != self.config.model:
-                raise RAGError("embedding_model_mismatch")
-            actual_provider = data.get("provider")
-            if actual_provider is not None:
-                if not isinstance(actual_provider, str) or not actual_provider.strip():
-                    raise RAGError("embedding_provider_mismatch")
-                if (self._observed_provider is not None
-                        and actual_provider.casefold() != self._observed_provider.casefold()):
-                    raise RAGError("embedding_provider_mismatch")
-                self._observed_provider = actual_provider
-            rows = data.get("data")
-            if not isinstance(rows, list) or len(rows) != len(batch):
-                raise RAGError("invalid_embeddings_count")
-            ordered = {}
-            for row in rows:
-                if not isinstance(row, dict):
-                    raise RAGError("invalid_embeddings")
-                index, vector = row.get("index"), row.get("embedding")
-                if (type(index) is not int or not 0 <= index < len(batch) or index in ordered
-                        or not isinstance(vector, list) or not vector
-                        or any(type(v) not in (int, float) for v in vector)):
-                    raise RAGError("invalid_embeddings")
-                try:
-                    array = np.asarray(vector, dtype=np.float64)
-                    norm = np.linalg.norm(array)
-                except (ValueError, TypeError, OverflowError):
-                    raise RAGError("invalid_embeddings") from None
-                if not np.isfinite(array).all() or not np.isfinite(norm) or norm <= 0:
-                    raise RAGError("invalid_embeddings")
-                if self.dimension is None:
-                    self.dimension = len(vector)
-                if len(vector) != self.dimension:
-                    raise RAGError("embedding_dimension_mismatch")
-                ordered[index] = array / norm
-            vectors.extend(ordered[i] for i in range(len(batch)))
+            normalized, self.dimension, self._observed_provider = validate_embedding_response(
+                data, self.config.model, len(batch), dimension=self.dimension,
+                observed_provider=self._observed_provider)
+            vectors.extend(normalized)
         return np.asarray(vectors)
 
     def embed_documents(self, texts):
@@ -146,4 +164,12 @@ class OpenRouterEmbedder:
         return np.asarray([self._cache[(key, self.dimension, self._observed_provider)]["vector"] for key in identities])
 
     def embed_query(self, query):
-        return self._encode([self.config.query_prefix + query], self.config.query_input_type)[0]
+        self.authorize()
+        key = digest([self.fingerprint, self._observed_provider, query])
+        if key not in self._query_cache:
+            self._query_cache[key] = self._encode(
+                [self.config.query_prefix + query], self.config.query_input_type)[0]
+            if len(self._query_cache) > self.client.settings.max_index_chunks:
+                self._query_cache = {key: self._query_cache[key]}
+        self.authorize()
+        return self._query_cache[key].copy()

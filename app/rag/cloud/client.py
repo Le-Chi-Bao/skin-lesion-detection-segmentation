@@ -35,6 +35,7 @@ class OpenRouterClient:
         self._sleep = sleep
         self.operation = Operation()
         self.total_requests = 0
+        self.total_usage = {}
         self.total_request_limit = None  # Optional tighter lifetime cap for live acceptance.
 
     def begin(self):
@@ -93,6 +94,7 @@ class OpenRouterClient:
                             v = usage.get(name)
                             if type(v) in (int, float) and math.isfinite(v) and v >= 0:
                                 self.operation.usage[name] = self.operation.usage.get(name, 0) + v
+                                self.total_usage[name] = self.total_usage.get(name, 0) + v
                     return data
                 code = {401: "openrouter_unauthorized", 402: "openrouter_payment_required",
                         403: "openrouter_forbidden", 404: "openrouter_model_or_endpoint_not_found",

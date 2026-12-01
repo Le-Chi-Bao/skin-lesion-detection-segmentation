@@ -89,16 +89,16 @@ def test_full_pipeline_three_modes_cache_and_grounded_sources(demo):
     dense = service.search("skin", "Dense", rerank=False)
     assert dense.status == "OK" and dense.usage["requests"] == 2
     hybrid = service.search("skin", "Hybrid", rerank=False)
-    assert hybrid.status == "OK" and hybrid.usage["requests"] == 1
+    assert hybrid.status == "OK" and hybrid.usage["requests"] == 0  # Cached query embedding.
     assert sum(len(p["input"]) > 1 for _, p in router.calls) == 1
     result = service.search("skin", "Hybrid", 3, rerank=True, ask=True)
     assert result.status == "OK" and result.sources and "[E1]" in result.answer
-    assert result.usage["requests"] == 3 and result.usage["total_tokens"] == 30
+    assert result.usage["requests"] == 2 and result.usage["total_tokens"] == 20
     citation = result.sources[0]
     assert citation["citation"] == next(h.chunk.citation for h in result.hits if h.chunk.chunk_id == citation["chunk_id"])
     rendered, status = format_response(result)
     assert "Câu trả lời có bằng chứng" in rendered and "Nguồn trích dẫn đã xác minh" in rendered
-    assert "API requests: 3" in status and "reported cost" in status and "SYNTHETIC DEMO" in status
+    assert "API requests: 2" in status and "reported cost" in status and "SYNTHETIC DEMO" in status
 
 
 def test_no_model_load_in_cloud_mode(demo, monkeypatch):
@@ -217,7 +217,7 @@ def test_corpus_content_model_chunk_and_session_cache_invalidation(tmp_path):
         grant_external(approvals, config)
         result = service.search("skin", "Dense", rerank=False)
         assert result.status == "OK" and {c.chunk_id for c in service.dense.chunks} != first_ids
-        assert result.usage["requests"] == 2  # Only edited chunks plus query, cached others retained.
+        assert result.usage["requests"] == 1  # Edited chunks only; query vector remains model-valid.
         service.dense.embedder.config = replace(config.embedding, model="approved/new-embedding")
         service.settings = replace(config, embedding=service.dense.embedder.config)
         grant_external(approvals, service.settings)
@@ -226,7 +226,7 @@ def test_corpus_content_model_chunk_and_session_cache_invalidation(tmp_path):
         from app.rag.chunking import RecursiveChunker
         service.chunker = RecursiveChunker(replace(config.chunking, max_tokens=250, overlap=20))
         result = service.search("skin", "Dense", rerank=False)
-        assert result.status == "OK" and result.usage["requests"] == 2
+        assert result.status == "OK" and result.usage["requests"] == 1
         other_router = MockRouter()
         other = create_service(settings=service.settings, transport=httpx.MockTransport(other_router))
         try:
@@ -372,6 +372,6 @@ def test_identical_demo_sessions_never_share_vector_cache(demo):
         assert second.search("skin", "Dense", rerank=False).usage["requests"] == 2
         assert second.dense.embedder._cache is not first.dense.embedder._cache
         first.close()
-        assert second.search("skin", "Dense", rerank=False).usage["requests"] == 1
+        assert second.search("skin", "Dense", rerank=False).usage["requests"] == 0
     finally:
         second.close()

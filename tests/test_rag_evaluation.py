@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 pytest.importorskip("ragas", reason="install requirements-rag-evaluation.txt for WP-RAGAS tests")
 
@@ -13,7 +14,7 @@ from app.rag.evaluation import (
 )
 from app.rag.evidence_summary import summarize_evidence
 from app.rag.models import Chunk, SearchHit
-from scripts.rag_evaluate import _ragas_metric_rows
+from scripts.rag_evaluate import _chunks_for_judge, _collect_candidate_pools, _ragas_metric_rows
 
 
 def test_precision_recall_use_fixed_cutoff_and_verified_relevant_ids():
@@ -106,3 +107,68 @@ def test_pipeline_calculates_context_metrics_only_for_verified_rows():
     assert measured["context_recall"]["value"] == 1.0
     assert measured["context_precision"]["status"] == "measured"
     assert all(item["value"] is None for item in metrics if item["mode"] != "BM25")
+
+
+def test_llm_judged_labels_are_scored_and_kept_separate_from_human_review():
+    rows = [{"mode": "BM25", "review_status": "pending_review", "human_review_status": "pending_review",
+             "label_origin": "llm_judge",
+             "relevant_chunk_ids": ["relevant-a"], "retrieved_context_ids": ["relevant-a"]}]
+    metrics = _ragas_metric_rows(rows)
+    measured = {item["metric"]: item for item in metrics if item["mode"] == "BM25"}
+    assert measured["context_precision"]["value"] == 1.0
+    assert measured["context_recall"]["value"] == 1.0
+    assert all(item["value"] is None for item in metrics if item["mode"] != "BM25")
+
+
+def test_failed_judge_rows_are_not_scored_as_zero():
+    rows = [{"mode": "BM25", "review_status": "pending_review", "human_review_status": "pending_review",
+             "label_origin": "unlabeled", "llm_judge_status": "failed", "relevant_chunk_ids": [],
+             "retrieved_context_ids": ["chunk-a"]}]
+    metrics = _ragas_metric_rows(rows)
+    measured = {item["metric"]: item for item in metrics if item["mode"] == "BM25"}
+    assert measured["context_precision"]["status"] == "N/A"
+    assert measured["context_recall"]["status"] == "N/A"
+
+
+def test_judge_batches_are_bounded_and_keep_each_candidate_once():
+    chunks = [Chunk(f"chunk-{i}", "doc-a", f"text {i}", {}) for i in range(5)]
+    groups = _chunks_for_judge(chunks, 500, {"question_id": "q1", "query": "question"})
+    assert len(groups) > 1
+    assert [chunk.chunk_id for group in groups for chunk in group] == [chunk.chunk_id for chunk in chunks]
+
+
+def test_candidate_pool_uses_top_30_without_reranking_and_resumes_checkpoint(tmp_path):
+    calls = []
+    hits = [SearchHit(Chunk(f"chunk-{i}", "doc-a", f"text {i}", {}), 1.0, "BM25")
+            for i in range(30)]
+
+    class Service:
+        class Embedder:
+            _query_cache = {}
+
+        dense = SimpleNamespace(embedder=Embedder())
+
+        def _refresh(self):
+            return tuple(hit.chunk for hit in hits), tuple(hit.chunk.chunk_id for hit in hits)
+
+        def _check_query(self, query):
+            assert query == "question"
+
+        def search(self, query, mode, top_k, *, rerank):
+            calls.append((mode, top_k, rerank))
+            return SimpleNamespace(status="OK", hits=hits)
+
+    questions = [{"question_id": "q1", "query": "question"}]
+    checkpoint = tmp_path / "pool.json"
+    identity = {"questions_sha256": "q", "config_sha256": "c"}
+    pools, timings = _collect_candidate_pools(Service(), questions, 2,
+                                               checkpoint_path=checkpoint, checkpoint_identity=identity)
+    assert calls == [(mode, 30, False) for mode in ("BM25", "Dense", "Hybrid") for _ in range(2)]
+    assert all(len(pools[("q1", mode)]) == 30 for mode in ("BM25", "Dense", "Hybrid"))
+    assert all(len(timings[mode]) == 2 for mode in ("BM25", "Dense", "Hybrid"))
+    resumed, resumed_timings = _collect_candidate_pools(
+        Service(), questions, 2, checkpoint_path=checkpoint, checkpoint_identity=identity)
+    assert len(calls) == 6
+    assert {key: [hit.chunk.chunk_id for hit in value] for key, value in resumed.items()} == {
+        key: [hit.chunk.chunk_id for hit in value] for key, value in pools.items()}
+    assert resumed_timings == timings

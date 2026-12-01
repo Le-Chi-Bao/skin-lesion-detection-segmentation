@@ -71,6 +71,6 @@ def test_ask_with_llm_keeps_local_retrieval_and_reports_required_approval():
         status = _render_status(response, MODE_LLM)
         assert response.status == "generation_disabled_by_operator"
         assert response.hits and not response.answer and response.usage["requests"] == 0
-        assert "external_processing" in status and "Evidence Summary vẫn hoạt động local" in status
+        assert "bật generation trong cấu hình" in status
     finally:
         service.close()

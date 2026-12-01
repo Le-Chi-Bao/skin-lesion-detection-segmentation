@@ -1,5 +1,13 @@
 # RAGAS Medical RAG Evaluation Report
 
+## Implementation update — 2026-12-01
+
+The evaluator now builds a Top-30 BM25/Dense/Hybrid union pool and uses OpenRouter to judge chunk relevance. It reports Precision@5, pool-relative Recall@5, MRR@10, nDCG@5, and custom Context Precision/Recall while retaining the source question statuses. Model routing is configured per stage, with a 500-request cap. The synthetic diagnostic passed both minimal and production-shaped embedding payloads after response model IDs were compared case-insensitively.
+
+Diagnostic evidence: auth and embedding catalog returned HTTP 200; both synthetic embedding probes returned one finite, nonzero 4096-dimensional vector. The API returned `Qwen/Qwen3-Embedding-8B` for configured ID `qwen/qwen3-embedding-8b`; case-only differences are accepted by the shared adapter/diagnostic validator. The three probe POSTs in this follow-up reported $0.00000015 total. During an earlier full test-suite invocation, the local-corpus browser integration sent one embedding batch and received `embedding_model_mismatch`; no judge request followed. That test now requires `RAG_LIVE_TESTS=1`.
+
+The first current RAGAS attempt stopped during candidate retrieval at `q21` Dense after `openrouter_rate_limited` persisted through the bounded retry. Following checkpoint support, a retry stopped at `q01` Dense with the same status and saved the completed BM25 pool for `q01`. The fingerprint-isolated collection contains 340 Qwen embeddings; no judge request or new metric report was produced. The runtime checkpoint stores completed ranking chunk IDs and timing samples, keyed to question/config/corpus/model/repeat hashes, so subsequent runs can resume completed retrievals without repeating them. Historical measurements below remain local E5 results.
+
 Run time: 2026-11-26T11:31:03.940773+00:00
 
 ## 1. Mục tiêu đánh giá

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.rag.config import RAGConfig
+from app.rag.cloud.judge import OpenRouterJudge, SYSTEM as JUDGE_SYSTEM
 from app.rag.evaluation import (
     ContextPrecisionByChunkId,
     ContextRecallByChunkId,
@@ -30,10 +31,12 @@ from app.rag.evaluation import (
     validate_evidence_sources,
 )
 from app.rag.evidence_summary import summarize_evidence
+from app.rag.models import SearchHit
 from app.rag.retrieval import LocalE5Embedder, tokenize
 from app.rag.runtime import create_service, load_environment
 
 MODES = ("BM25", "Dense", "Hybrid")
+SCORABLE_REVIEW_STATUSES = frozenset({"verified"})
 RAGAS_METRICS = (
     ("context_precision", "retrieval"),
     ("context_recall", "retrieval"),
@@ -67,20 +70,156 @@ def _read_questions(path):
     return questions
 
 
+def _is_scored(question):
+    return question.get("review_status") in SCORABLE_REVIEW_STATUSES and bool(question.get("relevant_chunk_ids"))
+
+
+def _collect_candidate_pools(service, questions, repeats, *, checkpoint_path=None, checkpoint_identity=None):
+    """Collect Top-30 rankings, checkpointing only IDs and timings for safe resumption."""
+    pools, timings = {}, defaultdict(list)
+    chunks, _ = service._refresh()
+    chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
+    checkpoint = {"schema": "wp6e-retrieval-pool-checkpoint-1",
+                  "identity": checkpoint_identity, "pools": {}}
+    if checkpoint_path and checkpoint_path.is_file():
+        try:
+            candidate = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if (candidate.get("schema") == checkpoint["schema"]
+                    and candidate.get("identity") == checkpoint_identity
+                    and isinstance(candidate.get("pools"), dict)):
+                checkpoint = candidate
+        except (OSError, ValueError, TypeError):
+            pass
+    for question in questions:
+        service._check_query(question["query"])
+        for mode in MODES:
+            key = question["question_id"] + "|" + mode
+            saved = checkpoint["pools"].get(key)
+            if isinstance(saved, dict):
+                ids, elapsed = saved.get("chunk_ids"), saved.get("latency_ms")
+                if (isinstance(ids, list) and all(isinstance(item, str) and item in chunks_by_id for item in ids)
+                        and isinstance(elapsed, list) and len(elapsed) == repeats
+                        and all(type(item) in (int, float) for item in elapsed)):
+                    pools[(question["question_id"], mode)] = tuple(
+                        SearchHit(chunks_by_id[item], 0.0, mode) for item in ids)
+                    timings[mode].extend(elapsed)
+                    continue
+            response = None
+            elapsed = []
+            if mode in {"Dense", "Hybrid"} and hasattr(service.dense.embedder, "_query_cache"):
+                service.dense.embedder._query_cache.clear()
+            for _ in range(repeats):
+                started = time.perf_counter()
+                response = service.search(question["query"], mode, 30, rerank=False)
+                measured = (time.perf_counter() - started) * 1000
+                timings[mode].append(measured)
+                elapsed.append(measured)
+            if response.status not in {"OK", "NO_MATCH"}:
+                raise ValueError(f"retrieval_failed:{question['question_id']}:{mode}:{response.status}")
+            pools[(question["question_id"], mode)] = tuple(response.hits)
+            checkpoint["pools"][key] = {"chunk_ids": [hit.chunk.chunk_id for hit in response.hits],
+                                        "latency_ms": elapsed}
+            if checkpoint_path:
+                checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                checkpoint_path.write_text(json.dumps(checkpoint, ensure_ascii=False), encoding="utf-8")
+    return pools, timings
+
+
+def _chunks_for_judge(chunks, max_chars, question):
+    """Pack deterministic candidate batches under the configured judge input limit."""
+    groups, current = [], []
+    for chunk in chunks:
+        candidate = current + [chunk]
+        size = (len(JUDGE_SYSTEM) + len(json.dumps({
+            "question": question,
+            "candidates": [{"chunk_id": item.chunk_id, "text": item.text} for item in candidate],
+        }, ensure_ascii=False)))
+        if current and size > max_chars:
+            groups.append(tuple(current))
+            current = [chunk]
+        else:
+            current = candidate
+    if current:
+        groups.append(tuple(current))
+    return groups
+
+
+def _label_questions(service, questions, pools, output_dir):
+    """Write pool-relative relevance judgments, separate from human review data."""
+    config = service.settings.evaluation.judge
+    if not config.enabled:
+        raise ValueError("evaluation judge is disabled in the RAG configuration")
+    service.cloud_client.total_request_limit = service.settings.evaluation.max_requests
+    judge = OpenRouterJudge(config, service.cloud_client)
+    labels, failures = {}, []
+    for original in questions:
+        ranked = {mode: pools[(original["question_id"], mode)] for mode in MODES}
+        candidates = {hit.chunk.chunk_id: hit.chunk for mode in MODES for hit in ranked[mode]}
+        chunks = tuple(candidates[key] for key in sorted(candidates))
+        try:
+            service._check_query(original["query"])
+            judgments = {}
+            for batch in _chunks_for_judge(chunks, config.max_input_chars,
+                                           {"question_id": original["question_id"],
+                                            "query": original["query"]}):
+                authorize = lambda batch=batch: service._authorize("evaluation", config, batch)
+                judgments.update(judge.label({"question_id": original["question_id"],
+                                              "query": original["query"]}, batch, authorize=authorize))
+            if set(judgments) != set(candidates):
+                raise ValueError("incomplete_judge_pool")
+            labels[original["question_id"]] = {
+                "status": "judged",
+                "label_origin": "llm_judge",
+                "pool_chunk_ids": sorted(candidates),
+                "relevant_chunk_ids": sorted(chunk_id for chunk_id, item in judgments.items()
+                                              if item["relevant"]),
+                "judgments": judgments,
+            }
+        except Exception:
+            labels[original["question_id"]] = {
+                "status": "failed", "label_origin": "llm_judge", "pool_chunk_ids": sorted(candidates),
+                "relevant_chunk_ids": [],
+            }
+            failures.append(original["question_id"])
+    target = output_dir / "llm_judged_labels.json"
+    target.write_text(json.dumps({
+        "schema": "wp6e-pool-relevance-1",
+        "pool_size_per_method": 30,
+        "recall_scope": "relevant chunks in the union of BM25, Dense, and Hybrid Top-30 pools",
+        "judge": {"model": config.model, "provider": config.provider},
+        "labels": labels,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return labels, target, failures
+
+
 def _vector_snapshot(config_path):
     import chromadb
     from chromadb.config import Settings
     from dataclasses import replace
 
     settings = RAGConfig.load(config_path)
-    model_path = Path(settings.embedding.model)
-    if not model_path.is_absolute():
-        model_path = (config_path.parent / model_path).resolve()
-    embedder = LocalE5Embedder(replace(settings.embedding, model=str(model_path)))
+    if settings.vector_store is None:
+        return {"count": 0, "sha256": None, "collection": None, "embedding_fingerprint": None}
+    if settings.embedding.backend == "local":
+        model_path = Path(settings.embedding.model)
+        if not model_path.is_absolute():
+            model_path = (config_path.parent / model_path).resolve()
+        embedder = LocalE5Embedder(replace(settings.embedding, model=str(model_path)))
+    else:
+        from app.rag.cloud.client import OpenRouterClient
+        from app.rag.cloud.embeddings import OpenRouterEmbedder
+        transport_client = OpenRouterClient(settings.cloud)
+        embedder = OpenRouterEmbedder(settings.embedding, transport_client)
     fingerprint = embedder.persistent_fingerprint
     vector_path = (config_path.parent / settings.vector_store.path).resolve()
     client = chromadb.PersistentClient(path=str(vector_path), settings=Settings(anonymized_telemetry=False))
-    collection = client.get_collection("medical-e5-" + fingerprint[:32])
+    try:
+        collection = client.get_collection("medical-e5-" + fingerprint[:32])
+    except Exception:
+        if settings.embedding.backend == "openrouter":
+            transport_client.close()
+        return {"count": 0, "sha256": None, "collection": "medical-e5-" + fingerprint[:32],
+                "embedding_fingerprint": fingerprint}
     rows = collection.get(include=["embeddings", "metadatas"])
     digest = hashlib.sha256()
     for index, chunk_id in enumerate(sorted(rows["ids"])):
@@ -89,7 +228,12 @@ def _vector_snapshot(config_path):
         digest.update(rows["embeddings"][position].tobytes())
         metadata = rows["metadatas"][position] or {}
         digest.update(metadata.get("content_sha256", "").encode("ascii"))
+    dimensions = (len(rows["embeddings"][0]) if rows.get("embeddings") is not None
+                  and len(rows["embeddings"]) > 0 else settings.embedding.dimensions)
+    if settings.embedding.backend == "openrouter":
+        transport_client.close()
     return {"count": collection.count(), "sha256": digest.hexdigest(), "collection": collection.name,
+            "dimensions": dimensions,
             "embedding_fingerprint": fingerprint}
 
 
@@ -139,28 +283,30 @@ def _ragas_metric_rows(evaluation_rows):
     rows = []
     for mode in MODES:
         eligible = [item for item in evaluation_rows if item["mode"] == mode
-                    and item["human_review_status"] == "verified" and item["relevant_chunk_ids"]]
+                    and (item.get("label_origin") == "llm_judge"
+                         or item.get("review_status", item.get("human_review_status")) in SCORABLE_REVIEW_STATUSES)
+                    and item["relevant_chunk_ids"]]
         for metric, scope in RAGAS_METRICS:
             if metric == "context_precision" and eligible:
                 scorer = ContextPrecisionByChunkId()
                 values = [scorer.score(retrieved_context_ids=item["retrieved_context_ids"],
                                        reference_context_ids=item["relevant_chunk_ids"]).value
                           for item in eligible]
-                value, status, reason = mean_or_none(values), "measured", "RAGAS custom metric; reviewer-approved chunk IDs"
+                value, status, reason = mean_or_none(values), "measured", "RAGAS custom metric; pool-relative relevance labels"
             elif metric == "context_recall" and eligible:
                 scorer = ContextRecallByChunkId()
                 values = [scorer.score(retrieved_context_ids=item["retrieved_context_ids"],
                                        reference_context_ids=item["relevant_chunk_ids"]).value
                           for item in eligible]
-                value, status, reason = mean_or_none(values), "measured", "RAGAS custom metric; reviewer-approved chunk IDs"
+                value, status, reason = mean_or_none(values), "measured", "RAGAS custom metric; pool-relative relevance labels"
             elif metric == "context_recall":
-                value, status, reason = None, "N/A", "no human-verified relevant chunk IDs"
+                value, status, reason = None, "N/A", "no valid human or LLM-judged relevant chunk IDs"
             elif metric == "context_precision":
-                value, status, reason = None, "N/A", "no human-verified relevant chunk IDs"
+                value, status, reason = None, "N/A", "no valid human or LLM-judged relevant chunk IDs"
             elif metric == "unsupported_claim_rate":
                 value, status, reason = None, "N/A", "no real LLM generation is enabled"
             else:
-                value, status, reason = None, "N/A", "LLM judge not run; response is extractive Evidence Summary"
+                value, status, reason = None, "N/A", "generation quality is outside this retrieval evaluation"
             rows.append({"mode": mode, "metric": metric, "scope": scope, "value": value,
                          "status": status, "reason": reason, "ragas_version": "0.4.4"})
     return rows
@@ -179,12 +325,13 @@ def _build_report(report):
         f"Run time: {report['run_metadata']['timestamp_utc']}",
         "",
         "## 1. Mục tiêu đánh giá",
-        "Đo retrieval BM25, Dense multilingual E5 Small và Hybrid RRF trên cùng bộ 40 câu WP6E; "
-        "kiểm tra citation metadata và Evidence Summary extractive. Không chạy LLM generation.",
+        "Đo retrieval BM25, Dense OpenRouter và Hybrid RRF trên cùng bộ 40 câu WP6E; "
+        "có thể dùng OpenRouter judge tạo nhãn riêng, không thay đổi nguồn human-review.",
         "",
         "## 2. Dataset và tính hợp lệ của nhãn",
         f"WP6E có {report['dataset_summary']['question_count']} câu. "
-        f"{report['dataset_summary']['verified_count']} verified, "
+        f"{report['dataset_summary']['verified_count']} human verified, "
+        f"{report['dataset_summary'].get('llm_judged_count', 0)} LLM-judged, "
         f"{report['dataset_summary']['pending_review_count']} pending_review. "
         "Không dùng nhãn pending_review làm ground truth. File review mẫu có 15 câu gồm câu được đánh dấu "
         "ngoài phạm vi để người đánh giá xác minh.",
@@ -202,9 +349,11 @@ def _build_report(report):
         f"{report['vector_integrity']['baseline_exactly_recovered']}.",
         "",
         "## 4. Các metric và cách tính",
-        "Precision@5, Recall@5, MRR@10 và nDCG@5 dùng relevant_chunk_ids chỉ khi câu đã verified. "
+        "Precision@5, Recall@5, MRR@10, nDCG@5 và custom RAGAS Context Precision/Recall dùng nhãn human "
+        "verified hoặc LLM judge, với nguồn nhãn được ghi riêng. LLM Recall có mẫu số là relevant chunks "
+        "trong hợp nhất pool Top-30 của BM25, Dense và Hybrid (pool-relative), không phải toàn corpus. "
         "Custom RAGAS Context Precision là average precision theo các relevant chunk ở vị trí xếp hạng; "
-        "Context Recall là tỷ lệ relevant chunk IDs được truy xuất. Cả hai chỉ chạy khi có nhãn người duyệt. "
+        "Context Recall là tỷ lệ relevant chunk IDs được truy xuất. "
         "Citation validity kiểm tra document ID khớp, "
         "trang PDF dương, đường dẫn tồn tại, title và source locator. Evidence span validity kiểm tra "
         "trích đoạn nguyên văn có trong chunk được dẫn. Evidence coverage là proxy từ vựng, tính tỷ lệ "
@@ -230,7 +379,7 @@ def _build_report(report):
         display = ["N/A" if value is None else f"{value:.4f}" for value in values]
         lines.append(f"| {row['mode']} | {' | '.join(display)} |")
     lines.extend(["", "## 6. So sánh ba phương pháp",
-                  "Không xếp hạng chất lượng retrieval vì chưa có câu hỏi verified. Latency và citation "
+                  "Điểm dựa trên nhãn LLM cần được hiểu là LLM-judged. Latency và citation "
                   "metadata là số đo vận hành, không chứng minh relevance hoặc độ chính xác lâm sàng.",
                   "Hai câu được gắn cờ ngoài phạm vi trong dataset vẫn pending_review; abstention rate này chỉ là "
                   "quan sát mô tả, không phải kết quả scope đã xác minh.",
@@ -243,17 +392,21 @@ def _build_report(report):
                   f"{oos_abstention_text}. "
                   "Hai cờ scope vẫn pending_review. Kiểm tra này không đánh giá ngữ cảnh lâm sàng.",
                   "", "## 8. Giới hạn đánh giá tự động",
-                  "40/40 nhãn hiện pending_review. Chưa có reference answer hoặc relevant chunk IDs được duyệt. "
-                  "Không chạy LLM judge; OpenRouter không được gọi trong lượt này. RAGAS Faithfulness, Answer Relevancy "
-                  "và unsupported claim rate được ghi N/A. Context Precision/Recall chỉ dùng custom RAGAS metric "
-                  "khi có chunk IDs đã duyệt. Evidence Summary là trích xuất "
+                  f"Judge status: {report['run_metadata']['judge']['status']}; "
+                  f"model/provider: {report['run_metadata']['judge']['model']}/"
+                  f"{report['run_metadata']['judge']['provider']}; requests used/cap: "
+                  f"{report['run_metadata']['judge'].get('requests_used', 0)}/"
+                  f"{report['run_metadata']['judge'].get('request_budget', 0)}. "
+                  "LLM-judged labels có thể sai và không phải human/expert review. "
+                  "RAGAS Faithfulness, Answer Relevancy và unsupported claim rate được ghi N/A. "
+                  "Evidence Summary là trích xuất "
                   "theo từ khóa, không phải generation; lexical coverage và exact-span validation không thay thế review người. "
                   "Lượt chạy đầu đã upsert lại Chroma và làm đổi hash do sai khác số thực ở bước chuẩn hóa. "
                   "Event log cũ không giữ đủ 496 vector để xác nhận phục hồi bit-for-bit; hash baseline ban đầu "
                   "không được tuyên bố là đã khôi phục. Các lượt evaluation sau dùng attach vector read-only.",
                   "", "## 9. Kết luận",
-                  "Pipeline chạy được trên corpus local và đo latency/citation metadata. Chưa đủ bằng chứng để kết luận "
-                  "BM25, Dense hoặc Hybrid tốt hơn. Cần người đánh giá hoàn thành mẫu nhãn, sau đó chạy lại cùng pipeline.",
+                  "Pipeline đo BM25, Dense và Hybrid trên corpus đã cho phép OpenRouter. Báo cáo tách nhãn người duyệt "
+                  "và nhãn LLM; không diễn giải điểm judge thành đánh giá chuyên gia hoặc chất lượng lâm sàng.",
                   "", "## Tóm tắt cho slide bảo vệ",
                   f"- Đã chạy {report['dataset_summary']['question_count']} câu x 3 mode trên {report['corpus']['chunks']} chunks; "
                   f"citation metadata hợp lệ {report['citation_summary']['valid_metadata']}/"
@@ -261,7 +414,8 @@ def _build_report(report):
                   f"- Latency trung bình BM25/Dense/Hybrid lần lượt là "
                   f"{metric_rows['BM25']['latency_mean_ms']:.2f}/"
                   f"{metric_rows['Dense']['latency_mean_ms']:.2f}/"
-                  f"{metric_rows['Hybrid']['latency_mean_ms']:.2f} ms; retrieval quality metrics N/A do chưa có nhãn verified.",
+                  f"{metric_rows['Hybrid']['latency_mean_ms']:.2f} ms; số câu LLM-judged: "
+                  f"{report['dataset_summary'].get('llm_judged_count', 0)}.",
                   ""])
     return "\n".join(lines)
 
@@ -330,42 +484,70 @@ def _plot_results(output_dir, comparison, ragas_rows):
     plt.close(fig)
 
 
-def run(questions_path, config_path, output_dir, repeats):
+def run(questions_path, config_path, output_dir, repeats, *, judge_labels=False):
     import torch
     import ragas
     from ragas import EvaluationDataset
 
     questions = _read_questions(questions_path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    vectors_before = _vector_snapshot(config_path)
     service = create_service(config_path=config_path)
     try:
-        # Attach the authorized live chunks to Chroma without rebuilding or writing vectors.
+        service.cloud_client.total_request_limit = service.settings.evaluation.max_requests
         dense = service.dense
 
-        def attach_existing_vectors(chunks):
-            dense.clear()
-            dense.chunks = tuple(sorted({chunk.chunk_id: chunk for chunk in chunks}.values(),
-                                        key=lambda chunk: chunk.chunk_id))
-            dense.reused_count = len(dense.chunks)
+        if service.settings.embedding.backend == "local":
+            # The local E5 evaluation remains read-only against its prebuilt collection.
+            def attach_existing_vectors(chunks):
+                dense.clear()
+                dense.chunks = tuple(sorted({chunk.chunk_id: chunk for chunk in chunks}.values(),
+                                            key=lambda chunk: chunk.chunk_id))
+                dense.reused_count = len(dense.chunks)
 
-        dense.index = attach_existing_vectors
-        # Exclude the only deliberate warm-up from latency statistics.
-        service.search("viêm da cơ địa", "Dense", 10)
+            dense.index = attach_existing_vectors
+        # For a new cloud embedding model this creates its fingerprint-isolated collection once.
+        # The timed evaluation below reuses that collection without upserting it again.
+        service.search("viêm da cơ địa", "Dense", 30, rerank=False)
         warmup_completed = True
-        rows, timings = [], defaultdict(list)
+        vectors_before = _vector_snapshot(config_path)
+        if service.settings.embedding.backend == "openrouter":
+            # Dense.index() would upsert on every retrieval if invoked again.
+            def attach_existing_vectors(chunks):
+                dense.clear()
+                dense.chunks = tuple(sorted({chunk.chunk_id: chunk for chunk in chunks}.values(),
+                                            key=lambda chunk: chunk.chunk_id))
+                dense.reused_count = len(dense.chunks)
+
+            dense.index = attach_existing_vectors
+        checkpoint_identity = {
+            "questions_sha256": _sha256_file(questions_path),
+            "config_sha256": _sha256_file(config_path),
+            "corpus_fingerprint": _corpus_fingerprint(),
+            "embedding_fingerprint": vectors_before["embedding_fingerprint"],
+            "pool_size": 30,
+            "repeats": repeats,
+        }
+        pools, timings = _collect_candidate_pools(
+            service, questions, repeats,
+            checkpoint_path=output_dir / "retrieval_pool_checkpoint.json",
+            checkpoint_identity=checkpoint_identity)
+        if judge_labels:
+            judge_results, judged_questions_path, judge_failures = _label_questions(
+                service, questions, pools, output_dir)
+        else:
+            judge_results, judged_questions_path, judge_failures = {}, None, []
+        rows = []
         for question in questions:
+            judge_result = judge_results.get(question["question_id"], {})
+            judged_ids = judge_result.get("relevant_chunk_ids", [])
+            use_judge = judge_result.get("status") == "judged"
             for mode in MODES:
-                response = None
-                for _ in range(repeats):
-                    started = time.perf_counter()
-                    response = service.search(question["query"], mode, 10)
-                    timings[mode].append((time.perf_counter() - started) * 1000)
-                hits = response.hits
+                hits = pools[(question["question_id"], mode)]
                 chunk_ids = [hit.chunk.chunk_id for hit in hits]
-                verified = question.get("review_status") == "verified"
-                relevant_chunks = question.get("relevant_chunk_ids", []) if verified else []
-                if verified:
+                scored = use_judge or _is_scored(question)
+                relevant_chunks = (judged_ids if use_judge else
+                                   question.get("relevant_chunk_ids", []) if _is_scored(question) else [])
+                if scored:
                     precision, recall = precision_recall_at_k(chunk_ids, relevant_chunks, 5)
                     mrr, ndcg = mrr_at_k(chunk_ids, relevant_chunks, 10), ndcg_at_k(chunk_ids, relevant_chunks, 5)
                 else:
@@ -386,16 +568,21 @@ def run(questions_path, config_path, output_dir, repeats):
                     "question_id": question["question_id"],
                     "user_input": question["query"],
                     "mode": mode,
-                    "status": response.status,
+                    "status": "OK" if hits else "NO_MATCH",
                     "retrieved_contexts": [hit.chunk.text for hit in hits],
                     "retrieved_context_ids": chunk_ids,
                     "retrieved_document_ids": [hit.chunk.document_id for hit in hits],
                     "response": summary,
-                    "reference": question.get("reference") if verified else None,
-                    "relevant_document_ids": question.get("relevant_document_ids", []) if verified else [],
+                    "reference": question.get("reference") if scored else None,
+                    "relevant_document_ids": question.get("relevant_document_ids", []) if scored else [],
                     "relevant_chunk_ids": relevant_chunks,
                     "source_page": question.get("source", {}).get("pdf_page"),
                     "human_review_status": question.get("review_status", "pending_review"),
+                    "review_status": question.get("review_status", "pending_review"),
+                    "label_origin": ("llm_judge" if use_judge else
+                                     "human" if _is_scored(question) else "unlabeled"),
+                    "llm_judge_status": judge_result.get("status", "not_run"),
+                    "pool_relevant_count": len(judged_ids) if use_judge else None,
                     "evaluation_scope": "extractive_summary",
                     "out_of_scope": bool(question.get("out_of_scope", False)),
                     "precision_at_5": precision,
@@ -432,13 +619,15 @@ def run(questions_path, config_path, output_dir, repeats):
                 "mode": mode,
                 "question_count": len(mode_rows),
                 "verified_question_count": sum(row["human_review_status"] == "verified" for row in mode_rows),
+                "llm_judged_question_count": sum(row["label_origin"] == "llm_judge" for row in mode_rows),
                 "precision_at_5": mean_or_none([row["precision_at_5"] for row in mode_rows]),
                 "recall_at_5": mean_or_none([row["recall_at_5"] for row in mode_rows]),
                 "mrr_at_10": mean_or_none([row["mrr_at_10"] for row in mode_rows]),
                 "ndcg_at_5": mean_or_none([row["ndcg_at_5"] for row in mode_rows]),
                 "retrieval_metric_status": "measured" if any(
-                    row["human_review_status"] == "verified" and row["relevant_chunk_ids"]
-                    for row in mode_rows) else "N/A_no_verified_ground_truth",
+                    row["label_origin"] == "llm_judge"
+                    or row["human_review_status"] in SCORABLE_REVIEW_STATUSES and row["relevant_chunk_ids"]
+                    for row in mode_rows) else "N/A_no_scored_ground_truth",
                 "latency_mean_ms": statistics.mean(measured),
                 "latency_median_ms": statistics.median(measured),
                 "latency_p95_ms": sorted(measured)[max(0, int(0.95 * len(measured)) - 1)],
@@ -479,13 +668,14 @@ def run(questions_path, config_path, output_dir, repeats):
                 "python_version": platform.python_version(),
                 "ragas_version": ragas.__version__,
                 "evaluation_dataset_sha256": _sha256_file(questions_path),
+                "llm_judged_labels_sha256": _sha256_file(judged_questions_path) if judged_questions_path else None,
                 "rag_config_sha256": _sha256_file(config_path),
                 "corpus_fingerprint": _corpus_fingerprint(),
                 "embedding_fingerprint": vectors_before["embedding_fingerprint"],
                 "evaluation_dataset_samples": len(ragas_dataset),
-                "embedding_model": "intfloat/multilingual-e5-small",
-                "embedding_dimensions": 384,
-                "embedding_device": "cpu",
+                "embedding_model": service.settings.embedding.model,
+                "embedding_dimensions": vectors_after.get("dimensions") or getattr(service.dense.embedder, "dimension", None),
+                "embedding_device": service.settings.embedding.device,
                 "torch_version": torch.__version__,
                 "torch_threads": torch.get_num_threads(),
                 "cpu": platform.processor(),
@@ -495,24 +685,36 @@ def run(questions_path, config_path, output_dir, repeats):
                 "top_k": 10,
                 "repeats": repeats,
                 "warmup": "one Dense query, excluded from measured latency",
-                "judge": {"provider": None, "model": None, "status": "N/A_not_run",
-                          "reason": "no approved outbound medical-data evaluation in this run"},
-                "generation_enabled": False,
+                "judge": {"provider": service.settings.evaluation.judge.provider,
+                          "model": service.settings.evaluation.judge.model,
+                          "status": ("LLM_judged" if any(item.get("status") == "judged"
+                                                           for item in judge_results.values())
+                                     else "failed" if judge_labels and judge_failures else
+                                     "N/A_not_run" if not judge_labels else "no_valid_labels"),
+                          "derived_labels": str(judged_questions_path) if judged_questions_path else None,
+                          "judged_question_count": sum(item.get("status") == "judged"
+                                                        for item in judge_results.values()),
+                          "failed_question_ids": judge_failures,
+                          "request_budget": service.settings.evaluation.max_requests,
+                          "requests_used": service.cloud_client.total_requests,
+                          "usage": service.cloud_client.total_usage},
+                "generation_enabled": service.settings.generation.enabled,
                 "evaluation_scope": "retrieval_and_extractive_summary",
             },
             "dataset_summary": {
                 "question_count": len(questions),
                 "verified_count": sum(q.get("review_status") == "verified" for q in questions),
-                "pending_review_count": sum(q.get("review_status") != "verified" for q in questions),
+                "llm_judged_count": sum(item.get("status") == "judged" for item in judge_results.values()),
+                "pending_review_count": sum(q.get("review_status") not in SCORABLE_REVIEW_STATUSES for q in questions),
                 "out_of_scope_marked_count": sum(bool(q.get("out_of_scope")) for q in questions),
             },
-            "corpus": {"documents": 8, "chunks": vectors_before["count"],
-                       "embedding_model": "intfloat/multilingual-e5-small", "dimensions": 384,
+            "corpus": {"documents": 8, "chunks": len(service._refresh()[0]),
+                       "embedding_model": service.settings.embedding.model,
+                       "dimensions": vectors_after.get("dimensions") or getattr(service.dense.embedder, "dimension", None),
                        "chunking": "config/rag.local.json, unchanged"},
             "vector_integrity": {"before": vectors_before, "after": vectors_after,
                                  "unchanged_during_evaluation": vectors_before == vectors_after,
-                                 "baseline_exactly_recovered": vectors_before["sha256"] ==
-                                 "4390576688451c680c3e242ca880be166145376d1c70a4ff8ec74dae28bbbe10",
+                                 "baseline_exactly_recovered": None,
                                  "warmup_completed": warmup_completed},
             "retrieval_comparison": comparison,
             "ragas_metrics": metric_rows,
@@ -553,11 +755,14 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config/rag.local.json")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "runtime/rag/ragas_evaluation")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--judge-labels", action="store_true",
+                        help="Call the configured OpenRouter judge and write derived LLM labels.")
     args = parser.parse_args()
     if args.repeats < 1 or args.repeats > 20:
         parser.error("--repeats must be between 1 and 20")
     load_environment()
-    report = run(args.questions.resolve(), args.config.resolve(), args.output_dir.resolve(), args.repeats)
+    report = run(args.questions.resolve(), args.config.resolve(), args.output_dir.resolve(), args.repeats,
+                 judge_labels=args.judge_labels)
     print(json.dumps({"questions": report["dataset_summary"],
                       "retrieval_comparison": report["retrieval_comparison"],
                       "citation_summary": report["citation_summary"],

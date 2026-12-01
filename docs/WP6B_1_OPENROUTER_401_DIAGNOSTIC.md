@@ -193,6 +193,19 @@ support thời gian, endpoint/model, HTTP status và report đã che; giữ thô
 request identifiers trong trao đổi riêng với operator. Không gửi key, Authorization
 header, `.env`, raw body hoặc tài liệu y khoa vào issue/report công khai.
 
+## Follow-up — response model canonical casing
+
+On 2026-12-01, the configured `qwen/qwen3-embedding-8b` synthetic request returned HTTP
+200 and one finite, nonzero 4096-dimensional vector. The response's `model` field was
+`Qwen/Qwen3-Embedding-8B`, the same model identifier with canonical casing. Diagnostics
+now report allowlisted response-shape metadata (model match, key presence, data count,
+index type/value, vector type/dimension and finite/nonzero flags); raw response values,
+vector contents and input are never emitted. The production adapter and diagnostic use
+the same response validator and compare model IDs case-insensitively while rejecting
+other identifier changes. Minimal and production-shaped synthetic probes both passed
+after the case-insensitive comparison was added. Each POST reported a cost of
+$0.00000005; the three POSTs in this follow-up total $0.00000015.
+
 ## Files, regression và bảo toàn
 
 Chỉ thêm CLI `app/rag/cloud/diagnostics.py`, tests `tests/test_rag_cloud_diagnostics.py`

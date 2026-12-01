@@ -1,8 +1,8 @@
 {
   "version": "wp6d-local-consent-1",
   "indexing": "allowed",
-  "scope": "local_only",
-  "evidence": "User explicitly accepted these eight documents for local indexing in the WP6D request.",
+  "scope": "openrouter_allowed",
+  "evidence": "User authorized these eight documents for local indexing and OpenRouter processing on 2026-11-30.",
   "page_review_claim": "none; original conversion and review statuses retained",
   "documents": [
     {

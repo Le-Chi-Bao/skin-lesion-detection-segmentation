@@ -101,13 +101,9 @@ def format_response(response) -> tuple[str, str]:
     if response.usage.get("requests", 0) and "cost" not in response.usage:
         status += " · API có thể tính phí; provider chưa báo chi phí."
     if response.status == "generation_disabled_by_operator":
-        status += (" · Generation đang tắt. Ask with LLM cần generation.enabled=true và reviewer cấp "
-                   "external_processing cho từng tài liệu, đúng model/provider OpenRouter cùng thời hạn duyệt. "
-                   "Evidence Summary vẫn hoạt động local.")
+        status += " · Generation đang tắt trong cấu hình operator."
     elif response.status == "outbound_processing_not_approved":
-        status += (" · Bị chặn bởi consent local_only. Cần external_processing được reviewer duyệt cho từng tài liệu, "
-                   "đích OpenRouter, model/provider/action khớp và xác nhận absent_reviewed cho định danh bệnh nhân. "
-                   "Evidence Summary vẫn hoạt động local.")
+        status += " · Quyền OpenRouter hoặc kiểm tra toàn vẹn corpus không còn hợp lệ."
     elif response.status == "generator_unavailable":
         status += " · Không có model generation khả dụng."
     elif response.status == "openrouter_timeout":
@@ -132,12 +128,9 @@ def _render_status(response, interaction):
     label = " · SYNTHETIC DEMO" if response.synthetic else ""
     status = f"{response.mode}{label} · {response.elapsed_ms:.1f} ms · {response.status}"
     if interaction == MODE_LLM and response.status == "generation_disabled_by_operator":
-        status += (" · Truy xuất local thành công; cần bật generation và reviewer cấp external_processing "
-                   "cho từng tài liệu với model/provider OpenRouter khớp. Evidence Summary vẫn hoạt động local.")
+        status += " · Truy xuất vẫn hoàn tất; bật generation trong cấu hình để nhận câu trả lời LLM."
     elif interaction == MODE_LLM and response.status == "outbound_processing_not_approved":
-        status += (" · Bị chặn bởi consent local_only. Cần reviewer duyệt external_processing cho từng tài liệu, "
-                   "đích OpenRouter, model/provider/action khớp và absent_reviewed cho định danh bệnh nhân. "
-                   "Evidence Summary vẫn hoạt động local.")
+        status += " · Quyền OpenRouter hoặc toàn vẹn corpus đã bị thu hồi; chỉ nguồn local hợp lệ được giữ."
     elif interaction == MODE_LLM and response.status == "openrouter_timeout":
         status += " · OpenRouter quá thời gian chờ; kết quả truy xuất local vẫn được giữ."
     elif interaction == MODE_LLM and response.status.startswith("openrouter_"):
@@ -208,12 +201,8 @@ def render_rag_page(session_ttl: int = 3600):
         pass
     corpus_text = "Corpus local, embedding E5 và quyền index được cấu hình bởi operator." \
         if settings and settings.local_corpus else "Corpus và quyền xử lý được cấu hình bởi operator."
-    if settings and settings.local_corpus:
-        generation_text = ("Ask with LLM chỉ hoạt động khi có external_processing grant được reviewer duyệt "
-                           "cho từng tài liệu. Consent hiện tại local_only. Evidence Summary hoạt động local.")
-    else:
-        generation_text = "LLM khả dụng theo cấu hình." if settings and settings.generation.enabled \
-            else "LLM chưa bật; Evidence Summary hoạt động cục bộ."
+    generation_text = "LLM OpenRouter khả dụng theo cấu hình." if settings and settings.generation.enabled \
+        else "LLM chưa bật; Evidence Summary hoạt động cục bộ."
     gr.Markdown(
         "## Medical RAG\n" + corpus_text + " " + generation_text +
         "\n\nKhông nhập tên, mã định danh hoặc thông tin cá nhân bệnh nhân. "

@@ -33,6 +33,17 @@ def test_defaults_legacy_imports_and_old_wp6a_json():
     assert RAGService().search("skin").mode == "Hybrid"
 
 
+def test_evaluation_judge_and_persistent_openrouter_vector_config():
+    config = RAGConfig.from_dict({
+        "embedding": {"backend": "openrouter", "model": "baai/bge-m3"},
+        "vector_store": {"path": "vectors"},
+        "evaluation": {"max_requests": 500,
+                       "judge": {"enabled": True, "model": "openai/gpt-4o-mini", "temperature": 0}},
+    })
+    assert config.evaluation.max_requests == 500
+    assert config.evaluation.judge.enabled and config.vector_store.path == "vectors"
+
+
 @pytest.mark.parametrize("value", [
     [], None, "config", {"api_key": "forbidden"}, {"unknown": 1},
     {"manifest": "file.json"}, {"paths": {}},

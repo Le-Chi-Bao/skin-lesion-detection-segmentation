@@ -112,6 +112,33 @@ def test_embedding_order_batches_normalization_cache_and_usage():
     assert len(calls) == 3
 
 
+def test_embedding_accepts_provider_canonical_model_case():
+    def handle(request):
+        return httpx.Response(200, json={"model": "Qwen/Qwen3-Embedding-8B", "data": [
+            {"index": 0, "embedding": [1, 2, 3]}]})
+    cloud = embedder(client(handle), model="qwen/qwen3-embedding-8b")
+    assert cloud.embed_query("synthetic query").shape == (3,)
+
+
+def test_query_embedding_cache_reuses_vectors_but_rechecks_rights():
+    calls, allowed = [], {"value": True}
+    def handle(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": "baai/bge-m3", "data": [
+            {"index": 0, "embedding": [1, 2, 3]}]})
+    cloud = embedder(client(handle))
+    def authorize():
+        if not allowed["value"]:
+            raise RAGError("revoked")
+    cloud.authorize = authorize
+    first = cloud.embed_query("same query")
+    second = cloud.embed_query("same query")
+    assert len(calls) == 1 and np.array_equal(first, second)
+    allowed["value"] = False
+    with pytest.raises(RAGError, match="revoked"):
+        cloud.embed_query("same query")
+
+
 @pytest.mark.parametrize("rows", [
     [], [{"index": 1, "embedding": [1, 2]}], [{"index": True, "embedding": [1, 2]}],
     [{"index": 0, "embedding": []}], [{"index": 0, "embedding": [True, 2]}],

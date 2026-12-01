@@ -137,51 +137,30 @@ def test_chroma_fingerprint_separates_models(tmp_path):
     assert len(embedder.texts) == 1 and second.collection.name != first.collection.name
 
 
-def test_local_kit_requires_separate_per_document_openrouter_grant(local_kit):
+def test_local_kit_openrouter_consent_allows_configured_routes(local_kit):
     kit, markdown, approval = local_kit
     document = LocalKitImporter(kit, markdown, approval).import_manifest(approval).documents[0]
     rights = LocalKitRights(approval)
-    assert rights.external_evidence(document, "generation", "openai/gpt-4o-mini", "ReviewedProvider") is None
-
     consent = json.loads(approval.read_text(encoding="utf-8"))
-    now = datetime.now(UTC)
-    consent["external_processing"] = [{
-        "document_id": document.document_id,
-        "binding": document.record["local_binding"],
-        "status": "allowed",
-        "destination": "https://openrouter.ai/api/v1",
-        "patient_identifiers": "absent_reviewed",
-        "reviewer_id": "reviewer-test",
-        "evidence": "Synthetic unit test approval",
-        "reviewed_at": (now - timedelta(minutes=1)).isoformat(),
-        "review_again_at": (now + timedelta(days=1)).isoformat(),
-        "routes": [{"action": "generation", "model": "openai/gpt-4o-mini", "provider": "ReviewedProvider"}],
-    }]
+    consent["scope"] = "openrouter_allowed"
     approval.write_text(json.dumps(consent), encoding="utf-8")
     assert rights.external_evidence(document, "generation", "openai/gpt-4o-mini", "ReviewedProvider")
-    assert rights.external_evidence(document, "generation", "unapproved-model", "ReviewedProvider") is None
+    assert rights.external_evidence(document, "evaluation", "configured-model", None)
 
 
-def test_local_corpus_ask_stays_blocked_without_grant_and_preserves_local_hits(tmp_path):
-    from app.rag.runtime import create_service
-
-    values = json.loads(Path("config/rag.local.json").read_bytes())
-    values["local_corpus"]["kit"] = str(Path("bo_tai_lieu_y_khoa_tieng_viet_pdf_kit").resolve())
-    values["local_corpus"]["markdown"] = str(Path("data/rag/markdown").resolve())
-    values["local_corpus"]["approval"] = str(Path("data/rag/local_indexing_consent.json").resolve())
-    values["embedding"]["model"] = str(Path("model_store/embeddings/multilingual-e5-small").resolve())
-    values["vector_store"]["path"] = str((tmp_path / "vectors").resolve())
-    values["generation"] = {"enabled": True, "provider": "ReviewedProvider"}
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps(values), encoding="utf-8")
-    service = create_service(config_path=path)
-    try:
-        response = service.search("Đặc điểm lâm sàng viêm da cơ địa là gì?", "BM25", top_k=5, ask=True)
-        assert response.status == "outbound_processing_not_approved"
-        assert len(response.hits) > 0 and not response.answer and not response.sources
-        assert response.usage["requests"] == 0
-    finally:
-        service.close()
+def test_local_corpus_keeps_hash_bound_consent_when_openrouter_is_enabled(local_kit):
+    kit, markdown, approval = local_kit
+    consent = json.loads(approval.read_text(encoding="utf-8"))
+    consent["scope"] = "openrouter_allowed"
+    approval.write_text(json.dumps(consent), encoding="utf-8")
+    rights = LocalKitRights(approval)
+    document = LocalKitImporter(kit, markdown, approval).import_manifest(approval).documents[0]
+    assert rights.external_evidence(document, "embedding", "baai/bge-m3", None)
+    consent = json.loads(approval.read_text(encoding="utf-8"))
+    consent["documents"][0]["markdown_sha256"] = "0" * 64
+    approval.write_text(json.dumps(consent), encoding="utf-8")
+    assert not rights.allows(document)
+    assert rights.external_evidence(document, "embedding", "baai/bge-m3", None) is None
 
 
 def test_actual_e5_tokenizer_rechunks_without_truncation(local_kit):

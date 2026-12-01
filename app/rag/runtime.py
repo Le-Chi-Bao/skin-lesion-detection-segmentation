@@ -34,9 +34,6 @@ def create_service(*, demo: bool = False, config_path: Path | None = None,
         raise RAGError("incomplete_rag_paths")
     if settings.local_corpus is not None and (demo or config_path is None):
         raise RAGError("local_corpus_requires_operator_config")
-    if settings.local_corpus is not None and (settings.embedding.backend != "local"
-            or settings.reranking.enabled):
-        raise RAGError("local_consent_does_not_allow_cloud_processing")
     if config_path and settings.embedding.backend == "local":
         model = Path(settings.embedding.model)
         if not model.is_absolute() and (config_path.parent / model).is_dir():
@@ -53,15 +50,15 @@ def create_service(*, demo: bool = False, config_path: Path | None = None,
     dense = None
     if settings.vector_store:
         from app.rag.vector_store import ChromaDenseRetriever
-        if config_path is None or settings.embedding.dimensions is None:
-            raise RAGError("persistent_store_requires_config_and_dimensions")
+        if config_path is None:
+            raise RAGError("persistent_store_requires_config")
         dense = ChromaDenseRetriever(embeddings, (config_path.parent / settings.vector_store.path).resolve())
     service = RAGService(chunker=RecursiveChunker(settings.chunking), embedder=embeddings,
                          rrf_k=settings.rrf_k, candidates=settings.candidates,
                          bm25_k1=settings.bm25.k1, bm25_b=settings.bm25.b, settings=settings,
                          cloud_client=client, reranker=OpenRouterReranker(settings.reranking, client),
                          generator=OpenRouterGenerator(settings.generation, client), dense_retriever=dense)
-    if settings.local_corpus:
+    if settings.local_corpus and settings.embedding.backend == "local":
         from app.rag.chunking import E5BudgetChunker
         service.chunker = E5BudgetChunker(settings.chunking, embeddings)
     if demo:

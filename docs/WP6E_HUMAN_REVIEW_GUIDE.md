@@ -28,4 +28,4 @@ Never mark a question verified based only on retrieved ranking, lexical overlap,
 | `expected_abstention` | `true` or `false`, set after scope review. |
 | `review_notes` | Ambiguities, extraction issues, or rationale for the label. |
 
-After review, copy approved annotations into a version-controlled evaluation dataset or a separate reviewed file. The runner only counts rows whose WP6E input has `review_status=verified` and non-empty relevant chunk IDs as ground truth.
+After review, copy approved annotations into a version-controlled evaluation dataset or a separate reviewed file. Human labels use `review_status=verified`. The OpenRouter relevance judge writes separate pool-relative chunk labels to `runtime/rag/ragas_evaluation/llm_judged_labels.json`; it does not assign review statuses or replace any human annotation. LLM labels must not be described as human, expert, or clinical review.

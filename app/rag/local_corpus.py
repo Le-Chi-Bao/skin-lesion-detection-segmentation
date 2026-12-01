@@ -104,10 +104,10 @@ class LocalKitRights:
         try:
             grant = json.loads(self.approval.read_bytes())
             if (grant["version"] != "wp6d-local-consent-1" or grant["indexing"] != "allowed"
-                    or grant["scope"] != "local_only" or not grant["evidence"].strip()
+                    or grant["scope"] not in {"local_only", "openrouter_allowed"} or not grant["evidence"].strip()
                     or len(grant["documents"]) != 8 or grant["documents"].count(binding) != 1):
                 return None
-            return {"indexing": "allowed", "scope": "local_only", "evidence": grant["evidence"],
+            return {"indexing": "allowed", "scope": grant["scope"], "evidence": grant["evidence"],
                     "approval_sha256": digest(self.approval.read_bytes()), "page_review_claim": "none"}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
@@ -116,12 +116,16 @@ class LocalKitRights:
         return not document.synthetic and self.evidence(document.record["local_binding"]) is not None
 
     def external_evidence(self, document, action, model, provider):
-        """Require a separate, hash-bound outbound grant for every local-kit document."""
+        """Allow the repository-level OpenRouter grant while retaining hash-bound sources."""
         try:
             binding = document.record["local_binding"]
-            if not provider or not self.allows(document):
+            evidence = self.evidence(binding)
+            if not model or evidence is None or evidence["scope"] != "openrouter_allowed":
                 return None
             approval = json.loads(self.approval.read_bytes())
+            if approval.get("scope") == "openrouter_allowed":
+                return {"action": action, "model": model, "provider": provider,
+                        "destination": "https://openrouter.ai/api/v1", "scope": "openrouter_allowed"}
             matches = [item for item in approval.get("external_processing", [])
                        if item.get("document_id") == document.document_id
                        and item.get("binding") == binding]
